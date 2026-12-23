@@ -7,7 +7,12 @@ import { createServer, type AddressInfo } from 'node:net'
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { _electron as electron, expect, type Page } from '@stablyai/playwright-test'
+import {
+  _electron as electron,
+  expect,
+  type ElectronApplication,
+  type Page
+} from '@stablyai/playwright-test'
 import { test } from '../../desktop/electron-fixtures/orca-app'
 import {
   cleanupE2EDaemons,
@@ -231,7 +236,7 @@ type ProbeFacts = {
   acks: { terminal: string; seq: number; kind: string }[]
 }
 
-async function resetFrames(client: { app: import('@stablyai/playwright-test').ElectronApplication }): Promise<void> {
+async function resetFrames(client: { app: ElectronApplication }): Promise<void> {
   await client.app.evaluate(() => {
     const frames = (globalThis as { __e2eTerminalFrames?: unknown[] }).__e2eTerminalFrames
     if (frames) {
@@ -317,11 +322,28 @@ for (const mode of ['stays open', 'reopened'] as const) {
         }
         serve = await starting
         await client.page.waitForTimeout(1_500)
+        // A program reading single keys, then a paste, in the new terminal.
+        await client.page.keyboard.type(`read -rsn1 k; echo KEY${round}=$k`)
+        await client.page.keyboard.press('Enter')
+        await client.page.waitForTimeout(500)
+        await client.page.keyboard.press('y')
+        await client.page.waitForTimeout(500)
+        const pasteTab = await resolveActiveTabId(client.page)
+        await client.page.evaluate(
+          ({ id, text }) =>
+            window.__paneManagers
+              ?.get(id ?? '')
+              ?.getPanes?.()[0]
+              ?.terminal.paste(text),
+          { id: pasteTab, text: `echo PASTE${round}''_OK` }
+        )
+        await client.page.keyboard.press('Enter')
+        await client.page.waitForTimeout(1_000)
         const described = await describeInputDelivery(client.app, client.page, '\u0000')
         const facts: ProbeFacts = JSON.parse(described.slice(described.indexOf('\n') + 1))
         const toNew = facts.sent.filter((frame) => frame.terminal !== saved.handle)
         const got = toNew.map((frame) => frame.text).join('')
-        const acked = facts.acks.filter((ack) => ack.terminal !== saved.handle).at(-1)
+        const acked = facts.acks.findLast((ack) => ack.terminal !== saved.handle)
         const [firstLine] = got.split('\r')
         const whole = typed.includes(firstLine)
         const screen = await getTerminalContent(client.page, 1500)
@@ -330,8 +352,20 @@ for (const mode of ['stays open', 'reopened'] as const) {
         verdicts.push(verdict)
         console.log(
           `PROBE ${JSON.stringify({
-            mode, round, verdict, firstLine, got, lastAck: acked, lastSeq: toNew.at(-1)?.seq,
-            typedLines: typed.length, savedHandle: saved.handle, pane: facts.pane && { ...facts.pane, paneInput: undefined }, ran
+            mode,
+            round,
+            verdict,
+            firstLine,
+            got,
+            lastAck: acked,
+            lastSeq: toNew.at(-1)?.seq,
+            typedLines: typed.length,
+            keyOk: screen.includes(`KEY${round}=y`),
+            pasteOk: screen.includes(`PASTE${round}_OK`),
+            tailRan: toNew.length > 0 && !whole,
+            savedHandle: saved.handle,
+            pane: facts.pane && { ...facts.pane, paneInput: undefined },
+            ran
           })}`
         )
         console.log(`PROBE-SCREEN ${JSON.stringify(screen)}`)
