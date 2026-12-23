@@ -224,3 +224,123 @@ test('typing reaches the new shell after a paired desktop reopens on a replaced 
     rmSync(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
   }
 })
+
+type ProbeFacts = {
+  pane: ActivePaneConnection | null
+  sent: { terminal: string; seq: number; text: string }[]
+  acks: { terminal: string; seq: number; kind: string }[]
+}
+
+async function resetFrames(client: { app: import('@stablyai/playwright-test').ElectronApplication }): Promise<void> {
+  await client.app.evaluate(() => {
+    const frames = (globalThis as { __e2eTerminalFrames?: unknown[] }).__e2eTerminalFrames
+    if (frames) {
+      frames.length = 0
+    }
+  })
+}
+
+for (const mode of ['stays open', 'reopened'] as const) {
+  test(`PROBE half-typed line, desktop ${mode}`, async ({ testRepoPath }, testInfo) => {
+    test.setTimeout(1_000_000)
+    const rounds = mode === 'stays open' ? 12 : 10
+    const parent = mkdtempSync(path.join(os.tmpdir(), 'orca-e2e-half-'))
+    const userDataDir = mkdtempSync(path.join(parent, 'serve-'))
+    const { env } = isolatedServeProfile(userDataDir, {
+      NODE_ENV: 'development',
+      ORCA_E2E_ENFORCE_SINGLE_INSTANCE_LOCK: '1',
+      ORCA_E2E_HEADLESS: '1'
+    })
+    const port = await freeLoopbackPort()
+    let serve = await startServe(env, port)
+    const offer = { pairingUrl: serve.pairingUrl }
+    const host = new RuntimeClient(userDataDir, 10_000)
+    let client = await launchPairedElectronClient(offer, testInfo, 'half-typed')
+    const verdicts: string[] = []
+    try {
+      const added = await host.call<{ repo: { id: string } }>('repo.add', {
+        path: testRepoPath,
+        kind: 'folder'
+      })
+      let worktreeId = ''
+      await expect
+        .poll(async () => {
+          const listed = await host.call<{ worktrees: { id: string }[] }>('worktree.list', {
+            repo: `id:${added.result.repo.id}`
+          })
+          worktreeId = listed.result.worktrees[0]?.id ?? ''
+          return worktreeId
+        })
+        .not.toBe('')
+      await showServerTerminal(client.page, client.environmentId, worktreeId)
+      if (mode === 'stays open') {
+        await recordTerminalInputFrames(client.app)
+      }
+      for (let round = 0; round < rounds; round += 1) {
+        const saved = await waitUntilTypable(client.page)
+        await resetFrames(client)
+        if (mode === 'reopened') {
+          await client.quitPreservingProfile()
+        }
+        await serve.stop()
+        await cleanupE2EDaemons(userDataDir)
+        if (mode === 'reopened') {
+          client = await launchPairedElectronClient(offer, testInfo, 'half-typed', {
+            reuseUserDataDir: client.userDataDir,
+            hostMayBeDown: true
+          })
+          await recordTerminalInputFrames(client.app)
+          await showServerTerminal(client.page, client.environmentId, worktreeId)
+          await expect.poll(() => paneHandle(client.page), { timeout: 60_000 }).toBe(saved.handle)
+        }
+        await focusActiveTerminalInput(client.page)
+        await readActivePaneConnection(client.page)
+        const starting = startServe(env, port)
+        void starting.catch(() => undefined)
+        const typed: string[] = []
+        let linesAfterBind = 0
+        const deadline = Date.now() + 90_000
+        for (let line = 0; linesAfterBind < 3 && Date.now() < deadline; line += 1) {
+          const name = `r${round}n${line}`
+          const text = `echo ${name}a; echo ${name}b; echo ${name}c`
+          for (const key of text) {
+            await client.page.keyboard.type(key)
+            await client.page.waitForTimeout(35)
+          }
+          await client.page.keyboard.press('Enter')
+          typed.push(text)
+          const pane = await readActivePaneConnection(client.page)
+          if (pane?.handle && pane.handle !== saved.handle && pane.connected) {
+            linesAfterBind += 1
+          }
+        }
+        serve = await starting
+        await client.page.waitForTimeout(1_500)
+        const described = await describeInputDelivery(client.app, client.page, '\u0000')
+        const facts: ProbeFacts = JSON.parse(described.slice(described.indexOf('\n') + 1))
+        const toNew = facts.sent.filter((frame) => frame.terminal !== saved.handle)
+        const got = toNew.map((frame) => frame.text).join('')
+        const acked = facts.acks.filter((ack) => ack.terminal !== saved.handle).at(-1)
+        const [firstLine] = got.split('\r')
+        const whole = typed.includes(firstLine)
+        const screen = await getTerminalContent(client.page, 1500)
+        const ran = [...screen.matchAll(/(?:^|\n|\r)(r\d+n\d+[abc])(?=\r|\n)/g)].map((m) => m[1])
+        const verdict = got === '' ? 'NOTHING-SENT' : whole ? 'WHOLE' : 'CUT'
+        verdicts.push(verdict)
+        console.log(
+          `PROBE ${JSON.stringify({
+            mode, round, verdict, firstLine, got, lastAck: acked, lastSeq: toNew.at(-1)?.seq,
+            typedLines: typed.length, savedHandle: saved.handle, pane: facts.pane && { ...facts.pane, paneInput: undefined }, ran
+          })}`
+        )
+        console.log(`PROBE-SCREEN ${JSON.stringify(screen)}`)
+      }
+    } finally {
+      console.log(`PROBE-SUMMARY ${mode}: ${JSON.stringify(verdicts)}`)
+      await client.dispose()
+      await serve.stop()
+      await cleanupE2EDaemons(userDataDir)
+      rmSync(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    }
+  })
+}
