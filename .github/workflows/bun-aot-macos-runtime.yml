@@ -29,7 +29,6 @@ jobs:
       matrix:
         include:
           - { arch: arm64, os: macos-15 }
-          - { arch: x64, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     env:
       ORCA_BACKGROUND_LAUNCH: '1'

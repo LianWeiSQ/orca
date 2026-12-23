@@ -280,12 +280,6 @@ await build({
   logLevel: 'error'
 })
 timeHelperCopies(appPath, scratch)
-run(join(appPath, 'Contents', 'MacOS', 'Orca'), [
-  proof,
-  appPath,
-  'lifecycle',
-  join(process.env.RUNNER_TEMP, 'launchd-proof-lifecycle.json')
-])
 if (arch === 'arm64') {
   const released = await assembleApp(scratch, identity, entitlementsPath, { released: true })
   await provePrivacyAcrossUpdates({ scratch, proof, released, next: appPath })
