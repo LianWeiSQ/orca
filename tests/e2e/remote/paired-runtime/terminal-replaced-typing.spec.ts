@@ -277,6 +277,7 @@ for (const mode of ['stays open', 'reopened'] as const) {
         await recordTerminalInputFrames(client.app)
       }
       for (let round = 0; round < rounds; round += 1) {
+        await expect.poll(() => paneHandle(client.page), { timeout: 60_000 }).not.toBeNull()
         const saved = await waitUntilTypable(client.page)
         await resetFrames(client)
         if (mode === 'reopened') {
